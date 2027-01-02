@@ -1764,7 +1764,7 @@ std::vector<SlotItem> getSlots(const std::string& currentSlot) {
     if (dir) {
         struct dirent* ent;
         while ((ent = readdir(dir)) != nullptr) {
-            if (ent->d_name[0] == '.') continue;
+            if (ent->d_name[0] == '.' || ent->d_name[0] == '_') continue; // 忽略 _template
             std::string name = ent->d_name;
             std::string fullPath = std::string(BANK_ROOT) + "/" + name;
             if (dirExists(fullPath.c_str()) && name != currentSlot) {
@@ -1803,6 +1803,9 @@ bool switchSlot(const std::string& currentSlot,
         return false;
     }
 
+    bool targetExists = dirExists(targetPath.c_str());
+
+    // 1. 移走当前槽位
     if (dirExists(N3DS_DIR)) {
         if (rename(N3DS_DIR, backupPath.c_str()) != 0) {
             errMsg = ((g_lang == LANG_ZH)
@@ -1810,20 +1813,51 @@ bool switchSlot(const std::string& currentSlot,
             return false;
         }
     }
-    if (dirExists(targetPath.c_str())) {
+
+    // 2. 切入目标槽位
+    if (targetExists) {
+        // 已有槽位：直接重命名恢复
         if (rename(targetPath.c_str(), N3DS_DIR) != 0) {
             rename(backupPath.c_str(), N3DS_DIR);
             errMsg = (g_lang == LANG_ZH)
                 ? "移动失败 -> N3DS" : "Move failed -> N3DS";
             return false;
         }
+    } else if (dirExists(TEMPLATE_DIR)) {
+        // 新建空槽位 + 已有模板：直接克隆 _template -> Nintendo 3DS！
+        u8* fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, nullptr, nullptr);
+        if (fb) {
+            clearScreen(fb, COL_BG);
+            drawMedText(fb, 24, 100, (g_lang == LANG_ZH)
+                ? "正在从工具模板克隆新槽位..."
+                : "Cloning new slot from template...",
+                COL_CYAN);
+            gfxFlushBuffers();
+            gfxSwapBuffers();
+        }
+
+        if (!copyDirRecursive(TEMPLATE_DIR, N3DS_DIR)) {
+            deleteDirKernelFast(N3DS_DIR);
+            rename(backupPath.c_str(), N3DS_DIR);
+            errMsg = (g_lang == LANG_ZH)
+                ? "克隆工具模板失败！" : "Failed to clone template!";
+            return false;
+        }
     } else {
+        // 新建空槽位 + 尚无模板：创建空目录并写入首次初始化标记
         ensureDir(N3DS_DIR);
+        ensureDir(BANK_ROOT);
+        FILE* f = fopen(INIT_FLAG, "w");
+        if (f) {
+            fprintf(f, "1\n");
+            fclose(f);
+        }
     }
 
     writeCurrentSlot(targetSlot);
     return true;
 }
+
 //12
 bool launchTitle(u64 titleId, std::string& msg) {
     u8 param[0x300];
@@ -2012,6 +2046,150 @@ bool deleteTitleOptions(u64 titleId, int mode, std::string& msg) {
     }
     return true;
 }
+static const char* TEMPLATE_DIR = "sdmc:/3DSBank/_template";
+static const char* TOOLS_DIR    = "sdmc:/3DSBank/tools";
+static const char* INIT_FLAG    = "sdmc:/3DSBank/init_template.flag";
+
+bool copyFileChunked(const std::string& srcPath, const std::string& dstPath) {
+    FILE* fSrc = fopen(srcPath.c_str(), "rb");
+    if (!fSrc) return false;
+    FILE* fDst = fopen(dstPath.c_str(), "wb");
+    if (!fDst) {
+        fclose(fSrc);
+        return false;
+    }
+
+    std::vector<u8> buf(64 * 1024);
+    size_t n = 0;
+    bool ok = true;
+    while ((n = fread(buf.data(), 1, buf.size(), fSrc)) > 0) {
+        if (fwrite(buf.data(), 1, n, fDst) != n) {
+            ok = false;
+            break;
+        }
+    }
+    fclose(fSrc);
+    fclose(fDst);
+    return ok;
+}
+
+bool copyDirRecursive(const std::string& srcDir, const std::string& dstDir) {
+    DIR* dir = opendir(srcDir.c_str());
+    if (!dir) return false;
+    ensureDirRecursive(dstDir);
+
+    struct dirent* ent;
+    while ((ent = readdir(dir)) != nullptr) {
+        std::string name = ent->d_name;
+        if (name == "." || name == "..") continue;
+
+        std::string sPath = srcDir + "/" + name;
+        std::string dPath = dstDir + "/" + name;
+
+        if (dirExists(sPath.c_str())) {
+            if (!copyDirRecursive(sPath, dPath)) {
+                closedir(dir);
+                return false;
+            }
+        } else {
+            if (!copyFileChunked(sPath, dPath)) {
+                closedir(dir);
+                return false;
+            }
+        }
+    }
+    closedir(dir);
+    return true;
+}
+
+bool installCiaFile(const std::string& ciaPath) {
+    FILE* f = fopen(ciaPath.c_str(), "rb");
+    if (!f) return false;
+
+    fseek(f, 0, SEEK_END);
+    u64 fileSize = (u64)ftell(f);
+    fseek(f, 0, SEEK_SET);
+
+    Handle ciaHandle = 0;
+    if (R_FAILED(AM_StartCiaInstall(MEDIATYPE_SD, &ciaHandle))) {
+        fclose(f);
+        return false;
+    }
+
+    std::vector<u8> buf(128 * 1024);
+    u64 offset = 0;
+    while (offset < fileSize) {
+        size_t toRead = (size_t)std::min((u64)buf.size(), fileSize - offset);
+        size_t n = fread(buf.data(), 1, toRead, f);
+        if (n == 0) break;
+
+        u32 written = 0;
+        if (R_FAILED(FSFILE_Write(ciaHandle, &written, offset,
+                                  buf.data(), (u32)n, FS_WRITE_FLUSH))) {
+            AM_CancelCIAInstall(ciaHandle);
+            fclose(f);
+            return false;
+        }
+        offset += written;
+    }
+    fclose(f);
+
+    return R_SUCCEEDED(AM_FinishCiaInstall(ciaHandle));
+}
+
+void processAutoTemplateSetup() {
+    if (!fileExists(INIT_FLAG)) return;
+
+    DIR* dir = opendir(TOOLS_DIR);
+    std::vector<std::string> ciaFiles;
+    if (dir) {
+        struct dirent* ent;
+        while ((ent = readdir(dir)) != nullptr) {
+            std::string name = ent->d_name;
+            if (name.size() > 4 &&
+                toLowerStr(name.substr(name.size() - 4)) == ".cia") {
+                ciaFiles.push_back(std::string(TOOLS_DIR) + "/" + name);
+            }
+        }
+        closedir(dir);
+    }
+
+    for (size_t i = 0; i < ciaFiles.size(); ++i) {
+        u8* fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, nullptr, nullptr);
+        if (fb) {
+            clearScreen(fb, COL_BG);
+            char msg[128];
+            snprintf(msg, sizeof(msg), (g_lang == LANG_ZH)
+                ? "正在初始化工具并生成模板 (%d/%d)..."
+                : "Installing tools & building template (%d/%d)...",
+                (int)(i + 1), (int)ciaFiles.size());
+            drawMedText(fb, 24, 90, msg, COL_YELLOW);
+            drawMedText(fb, 24, 118, ciaFiles[i], COL_CYAN, 380);
+            gfxFlushBuffers();
+            gfxSwapBuffers();
+        }
+        installCiaFile(ciaFiles[i]);
+    }
+
+    // 安装完工具后，将当前纯净的 Nintendo 3DS 目录保存为 _template
+    if (!ciaFiles.empty() && dirExists(N3DS_DIR)) {
+        u8* fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, nullptr, nullptr);
+        if (fb) {
+            clearScreen(fb, COL_BG);
+            drawMedText(fb, 24, 100, (g_lang == LANG_ZH)
+                ? "正在保存纯净工具模板，请稍候..."
+                : "Saving base tool template, please wait...",
+                COL_GREEN);
+            gfxFlushBuffers();
+            gfxSwapBuffers();
+        }
+        deleteDirKernelFast(TEMPLATE_DIR);
+        copyDirRecursive(N3DS_DIR, TEMPLATE_DIR);
+    }
+
+    unlink(INIT_FLAG);
+}
+
 //13
 void renderMainUI(const std::vector<SlotItem>& slots, int cursor,
                   const std::string& currentSlot,
@@ -2225,6 +2403,9 @@ int main(int argc, char* argv[]) {
     g_hasSysFont = R_SUCCEEDED(fontEnsureMapped());
     Result nsRes = nsInit();
     Result amRes = amInit();
+    if (R_SUCCEEDED(amRes)) {
+        processAutoTemplateSetup();
+    }
 
     std::string currentSlot = readCurrentSlot();
     ensureDir(BANK_ROOT);
